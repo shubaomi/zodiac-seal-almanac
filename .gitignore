@@ -1,0 +1,13 @@
+# Local deployment and infrastructure files
+deploy.sh
+nginx.conf.example
+
+# Local secrets and certificates
+.env
+.env.*
+*.key
+*.pem
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
