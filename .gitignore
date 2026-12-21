@@ -1,5 +1,4 @@
 # Local deployment and infrastructure files
-deploy.sh
 nginx.conf.example
 
 # Local secrets and certificates
