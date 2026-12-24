@@ -23,6 +23,16 @@ command -v pm2 >/dev/null 2>&1 || {
 }
 
 echo "[1/4] Preparing $PROD_DIR"
+# Only the canonical production tree may register or retire builds.
+release_ticket=
+if [[ "$PROD_DIR" == "/data/prod"/zodiac-seal-almanac ]]; then
+  release_guard="$(dirname "$(realpath "$0")")/ops/release_guard.py"
+  exec 7<"$(dirname "$release_guard")"
+  flock -n 7 || { echo "Deployment guard busy" >&2; exit 1; }
+  release_ticket="$(python3 -I "$release_guard" begin main)" || exit 1
+  [[ -n "$release_ticket" ]] || exit 1
+fi
+
 install -d -m 0755 "$PROD_DIR"
 
 echo "[2/4] Installing zodiac-seal-almanac.html"
@@ -116,9 +126,13 @@ pm2 start "$PROD_DIR/start.sh" --name "$APP_NAME"
 echo "[4/4] Saving PM2 process list"
 pm2 save
 if curl -fsS --retry 8 --retry-delay 1 --retry-connrefused --max-time 5 "http://127.0.0.1:${PORT}/zodiac-seal-almanac.html" >/dev/null; then
+  if [[ -n "$release_ticket" ]]; then
+    python3 -I "$release_guard" finish "$release_ticket" "$PROD_DIR" || exit $?
+  fi
   retention_accept
 else
   echo "[retention] HTTP not verified; keeping pending and previous snapshots" >&2
+  exit 1
 fi
 
 echo "Deployment complete"
