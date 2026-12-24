@@ -2,6 +2,13 @@
 
 set -euo pipefail
 
+# Use the original command and arguments; nested acceptance runs share the same transaction.
+hr_ops="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/./ops" && pwd -P)"
+if [[ "${PROD_DIR:-/data/prod/zodiac-seal-almanac}" == /data/prod/zodiac-seal-almanac && -z "${HR_RELEASE_ID:-}" ]]; then
+  exec python3 -IB "$hr_ops/recovery.py" run "${BASH_SOURCE[0]}" "$@"
+fi
+
+
 SOURCE_FILE="${SOURCE_FILE:-$PWD/zodiac-seal-almanac.html}"
 PROD_DIR="${PROD_DIR:-/data/prod/zodiac-seal-almanac}"
 APP_NAME="${APP_NAME:-zodiac-seal-almanac}"
@@ -36,79 +43,7 @@ fi
 install -d -m 0755 "$PROD_DIR"
 
 echo "[2/4] Installing zodiac-seal-almanac.html"
-# Source before replacing program files. Keep one private pre-deploy archive.
-# A failed attempt leaves pending intact for the next retry.
-retention_prepare() {
-  local app='zodiac-seal-almanac' mode=${RELEASE_RETENTION:-apply}
-  local -a inputs=(zodiac-seal-almanac.html start.sh) files=()
-  local name size free tmp
-  ROLLBACK_SLOT=''
-  if [[ "$PROD_DIR" != "/data/prod/$app" || "$mode" == off ]]; then
-    echo "[retention] disabled or custom production path; skipping"
-    return 0
-  fi
-  [[ "$(realpath -e "$PROD_DIR")" == "$PROD_DIR" ]] || return 1
-  exec 8<"$PROD_DIR"
-  flock -n 8 || { echo "Cannot acquire deployment lock" >&2; return 1; }
-  local slot="/var/lib/hongrun-runtime-v1/$app"
-  [[ "$(realpath -m "$slot")" == "$slot" ]] || return 1
-  if [[ "$mode" == dry-run ]]; then
-    echo "[retention] would snapshot ${inputs[*]} into $slot"
-    return 0
-  fi
-  [[ "$mode" == apply ]] || return 1
-  for name in /var/lib/hongrun-runtime-v1 "$slot"; do
-    if [[ ! -e "$name" ]]; then mkdir -m 700 -- "$name"; fi
-    [[ -d "$name" && ! -L "$name" && "$(stat -c '%u:%a' "$name")" == "$EUID:700" ]] || return 1
-  done
-  for name in "$slot/previous.tar.gz" "$slot/pending.tar.gz"; do
-    [[ ! -L "$name" && ( ! -e "$name" || -f "$name" ) ]] || return 1
-  done
-  if [[ -f "$slot/pending.tar.gz" ]]; then
-    tar -tzf "$slot/pending.tar.gz" >/dev/null
-    echo "[retention] keeping pending recovery snapshot from interrupted deploy"
-    ROLLBACK_SLOT="$slot"
-    return 0
-  fi
-  if [[ ! -e "$PROD_DIR/${inputs[0]}" ]]; then
-    echo "[retention] no previous build to capture"
-    return 0
-  fi
-  for name in "${inputs[@]}"; do
-    if [[ -e "$PROD_DIR/$name" ]]; then files+=("$name"); fi
-  done
-  # Reserve at least 1 GiB besides the estimated uncompressed archive.
-  size="$(cd "$PROD_DIR" && du -scB1 --apparent-size -- "${files[@]}" | tail -1 | cut -f1)"
-  free="$(df -B1 --output=avail "$slot" | tail -1)"
-  if (( free < 1073741824 + size * 2 )); then
-    echo "[retention] insufficient room for rollback; stopping before replacement" >&2
-    return 1
-  fi
-  tmp="$(mktemp "$slot/.snapshot.XXXXXXXX")"
-  if ! tar --one-file-system --exclude='.env*' --exclude='.next/cache' \
-      --exclude='public/audio' --exclude='uploads' --exclude='*.sqlite*' --exclude='*.db' \
-      --exclude='logs' --exclude='backups' --exclude='*.log' \
-      -czf "$tmp" -C "$PROD_DIR" -- "${files[@]}" || ! tar -tzf "$tmp" >/dev/null; then
-    rm -f -- "$tmp"
-    echo "[retention] cannot verify rollback archive; stopping before replacement" >&2
-    return 1
-  fi
-  mv -T -- "$tmp" "$slot/pending.tar.gz"
-  ROLLBACK_SLOT="$slot"
-  echo "[retention] rollback staged: $slot/pending.tar.gz"
-}
-
-retention_accept() {
-  [[ -n "$ROLLBACK_SLOT" ]] || return 0
-  if [[ "$(realpath -e "$ROLLBACK_SLOT")" == "$ROLLBACK_SLOT" &&
-        ! -L "$ROLLBACK_SLOT/pending.tar.gz" && -f "$ROLLBACK_SLOT/pending.tar.gz" ]] &&
-      mv -T -- "$ROLLBACK_SLOT/pending.tar.gz" "$ROLLBACK_SLOT/previous.tar.gz"; then
-    echo "[retention] rollback: $ROLLBACK_SLOT/previous.tar.gz"
-  else
-    echo "[retention] cannot rotate snapshot; inspect $ROLLBACK_SLOT" >&2
-  fi
-}
-retention_prepare
+if [[ -n "${HR_RELEASE_ID:-}" ]]; then python3 -IB "$hr_ops/recovery.py" arm; fi
 install -m 0644 "$SOURCE_FILE" "$PROD_DIR/zodiac-seal-almanac.html"
 
 echo "[3/4] Starting static service on 127.0.0.1:$PORT"
@@ -129,7 +64,6 @@ if curl -fsS --retry 8 --retry-delay 1 --retry-connrefused --max-time 5 "http://
   if [[ -n "$release_ticket" ]]; then
     python3 -I "$release_guard" finish "$release_ticket" "$PROD_DIR" || exit $?
   fi
-  retention_accept
 else
   echo "[retention] HTTP not verified; keeping pending and previous snapshots" >&2
   exit 1

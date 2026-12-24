@@ -1,4 +1,5 @@
 """Deployment-local retention. Run only from the owning deploy script under its lock."""
+import subprocess
 import base64
 import hashlib
 import json
@@ -166,6 +167,10 @@ def verify_fairytale(lane, path):
 
 def health():
     body = json.loads(get("/api/health"))
+    if APP == "hongrun-auth":
+        require(body.get("success") is True and body["data"].get("database") == "ok"
+                and body["data"].get("status") == "ok", "auth database unavailable")
+        return
     require(isinstance(body, dict) and body and body.get("ok") is not False and
             body.get("status") not in ("error", "failed", "unhealthy"), "unhealthy")
 
@@ -174,12 +179,27 @@ def verify_public(lane, path):
     if APP == "fairytale":
         return verify_fairytale(lane, path)
     if APP == "hongrun-auth":
-        require(json.loads(get("/.well-known/jwks.json"))["keys"], "no public keys")
+        response = json.loads(get("/.well-known/jwks.json"))
+        keys = response.get("data", {}).get("keys")
+        require(response.get("success") is True and isinstance(keys, list) and keys
+                and all(isinstance(k, dict) and k.get("kid") for k in keys), "no public keys")
         health()
     elif KIND == "static":
         filename = APP + ".html" if APP in ("twelve-shichen", "zodiac-seal-almanac", "chronoglobe") else "index.html"
         folder = path / "public" if APP == "explainit" else path
+        if APP == "explainit":
+            if folder.is_symlink():
+                actual = folder.resolve(strict=True)
+                require(actual.parent == physical(PROD / "releases"), "foreign public release")
+                folder = actual
+            health()
         same_file(folder, filename, "/")
+        if APP == "clocks":
+            for page in sorted(folder.glob("*/index.html")):
+                slug = page.parent.name
+                require(re.fullmatch("[a-z0-9-]+", slug) and not page.parent.is_symlink(),
+                        "unexpected clock route")
+                same_file(folder, slug + "/index.html", "/" + slug + "/")
         if APP == "pao":
             same_file(path, filename, "/poker/settings")
         if APP == "chronoglobe":
@@ -319,6 +339,36 @@ def protected_releases(lane, history, previous):
                     if ref.is_file() and ref.stat().st_size < 16384:
                         keep.update(re.findall(VERSION, ref.read_text()))
         keep.update(other)
+    # Only recent or active release records confer protection. Do not follow
+    # their whole historical chain or every version would live forever.
+    if root is not None:
+        for name in tuple(keep):
+            require(Path(name).name == name and name not in ("", ".", ".."), "bad version")
+            for record in (root / name / "ROLLBACK_TARGET", root / name / "previous-target.txt",
+                           PROD / "backups" / name / "previous-target.txt",
+                           Path("/data/backups") / APP / name / "previous-target.txt"):
+                if not os.path.lexists(record):
+                    continue
+                require(record.resolve(strict=True) == record and record.is_file()
+                        and record.stat().st_size < 4096, "unsafe rollback reference")
+                value = record.read_text().strip()
+                if not value:
+                    continue
+                target = Path(value)
+                if not target.is_absolute():
+                    target = (root if len(target.parts) == 1 else root.parent) / target
+                require(target.parent == root and target.name not in (".", ".."), "foreign rollback target")
+                keep.add(target.name)
+        recovery = Path("/var/lib/hongrun-recovery-v5") / APP
+        for slot in ("previous", "pending"):
+            f = recovery / slot / "record.json"
+            if f.exists():
+                require(f.resolve(strict=True) == f, "aliased recovery record")
+                snapshot = json.loads(f.read_bytes())
+                require(snapshot["app"] == APP, "foreign recovery record")
+                old = Path(snapshot["before"]["marker"][0])
+                if old.parent == root:
+                    keep.add(old.name)
     return keep
 
 
@@ -464,6 +514,8 @@ def finish(encoded, targets):
         binding = anchor(lane, path)
         verify(lane, path, binding)
         accepted.append((lane, path, binding, prior))
+    if os.environ.get("HR_RELEASE_ID"):
+        subprocess.run([sys.executable, "-IB", str(SOURCE / "ops/recovery.py"), "accept"], check=True)
     print("[retention] public checks passed", APP)
     if MODE == "off":
         return
@@ -473,7 +525,7 @@ def finish(encoded, targets):
             removed = clean(ticket, lane, path, binding, data, prior)
         except Exception as error:
             print("[retention] cleanup incomplete; preserving deployment:", type(error).__name__, file=sys.stderr)
-            removed = True
+            return 4
         if removed:
             try:
                 verify(lane, path, binding)
@@ -496,6 +548,8 @@ if __name__ == "__main__":
             asset = "static/" + bid + "/_buildManifest.js"
             same_file(folder, asset, "/_next/" + asset)
             verify_public("main", PROD)
+            if os.environ.get("HR_RELEASE_ID"):
+                subprocess.run([sys.executable, "-IB", str(SOURCE / "ops/recovery.py"), "accept"], check=True)
         elif action == "finish":
             sys.exit(finish(args[0], args[1:]))
         else:
