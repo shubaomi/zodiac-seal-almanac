@@ -4,6 +4,14 @@ set -euo pipefail
 
 # Use the original command and arguments; nested acceptance runs share the same transaction.
 hr_ops="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/./ops" && pwd -P)"
+if [[ "${1:-}" == --build-only ]]; then
+  shift
+  exec python3 -IB "$hr_ops/build_only.py" "$@"
+fi
+if (( $# )); then
+  echo "Expected --build-only ACTION SHA, or no arguments for full deployment." >&2
+  exit 2
+fi
 if [[ "${PROD_DIR:-/data/prod/zodiac-seal-almanac}" == /data/prod/zodiac-seal-almanac && -z "${HR_RELEASE_ID:-}" ]]; then
   exec python3 -IB "$hr_ops/recovery.py" run "${BASH_SOURCE[0]}" "$@"
 fi
